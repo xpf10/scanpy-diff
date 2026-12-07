@@ -292,10 +292,39 @@ sd.find_markers(
     padj_cutoff=1.0,         # 校正 p 值过滤
     only_positive=False,     # 只返回上调基因
     correction_method='fdr_bh',  # 多重比较校正方法
+    log2fc_mode='seurat',     # seurat / seurat_exact / scanpy
     use_raw=False,           # 使用 adata.raw
+    n_jobs=None,             # Wilcoxon/ROC 线程数；DESeq2 透传 n_cpus
     verbose=True,            # 打印进度
 )
 ```
+
+### Seurat 数值对齐
+
+Seurat 的 `FoldChange` 先把 pseudocount 加到 `sum(expm1(x))` 再除以细胞数，而旧的 `log2fc_mode='seurat'` 是在均值后加 pseudocount。新增加 `seurat_exact` 可精确匹配 Seurat：
+
+```python
+markers = sd.find_markers(
+    adata,
+    groupby='condition',
+    group='HeartFailure',
+    reference='Control',
+    method='wilcoxon',
+    log2fc_mode='seurat_exact',   # 精确匹配 Seurat FoldChange
+    correction_method='bonferroni',  # 匹配 Seurat FindMarkers 默认校正
+    correction_scope='tested',       # Seurat 只校正实际检测的基因
+    n_jobs=8,
+)
+```
+
+旧 `seurat` 模式保留原行为，避免破坏已有结果。
+
+### 多线程
+
+- `wilcoxon` 和 `roc` 按基因块使用线程池并行，结果与串行完全一致。
+- `deseq2` 将 `n_jobs` 透传给 pydeseq2 的 `n_cpus`；`None` 保留 pydeseq2 默认行为。
+- `find_all_markers()` 会将 `n_jobs` 传递给每个分组比较。
+- 建议大数据设置 `n_jobs=4~8`，并将 `OMP_NUM_THREADS`/`OPENBLAS_NUM_THREADS` 设为 1，避免嵌套并行。
 
 ---
 

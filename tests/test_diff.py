@@ -1000,3 +1000,357 @@ class TestRobustnessAndEdgeCases:
         # 2. Verify results are sensible
         assert "cluster" in res_fast.columns
         assert len(res_fast) > 0
+
+
+# ---------------------------------------------------------------------------
+# Seurat alignment and parallel execution
+# ---------------------------------------------------------------------------
+
+
+class TestSeuratAlignmentAndParallel:
+    """Regression tests for exact Seurat compatibility and threaded execution."""
+
+    def test_seurat_exact_log2fc_matches_manual_formula(self, simple_adata):
+        """Seurat adds the pseudocount to the sum before dividing by cell count."""
+        from scanpy_diff._stats import compute_log2fc
+
+        x1 = simple_adata.X[:100]
+        x2 = simple_adata.X[100:]
+        lin1 = np.expm1(x1)
+        lin2 = np.expm1(x2)
+        expected = np.log2((lin1.sum(axis=0) + 1.0) / x1.shape[0]) - np.log2(
+            (lin2.sum(axis=0) + 1.0) / x2.shape[0]
+        )
+        actual = compute_log2fc(x1, x2, mode="seurat_exact")
+        np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
+
+        legacy = compute_log2fc(x1, x2, mode="seurat")
+        assert not np.allclose(actual, legacy)
+
+    def test_find_markers_seurat_exact_and_bonferroni(self, simple_adata):
+        """The public API should expose Seurat-compatible FC and correction."""
+        result = find_markers(
+            simple_adata,
+            groupby="cluster",
+            group="0",
+            reference="1",
+            method="wilcoxon",
+            min_pct=0.0,
+            logfc_threshold=0.0,
+            log2fc_mode="seurat_exact",
+            correction_method="bonferroni",
+            verbose=False,
+        ).set_index("gene")
+
+        x1 = np.expm1(simple_adata.X[:100])
+        x2 = np.expm1(simple_adata.X[100:])
+        expected_fc = np.log2((x1.sum(axis=0) + 1.0) / 100) - np.log2(
+            (x2.sum(axis=0) + 1.0) / 100
+        )
+        expected_fc = pd.Series(expected_fc, index=simple_adata.var_names)
+        np.testing.assert_allclose(
+            result.loc[expected_fc.index, "log2fc"],
+            expected_fc,
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        expected_padj = np.minimum(result["pval"].to_numpy() * simple_adata.n_vars, 1.0)
+        np.testing.assert_allclose(result["padj"], expected_padj, rtol=1e-12, atol=1e-12)
+        assert result.attrs["log2fc_mode"] == "seurat_exact"
+
+    def test_wilcoxon_parallel_matches_serial(self, simple_adata):
+        """Threaded gene blocks must preserve scores and p-values exactly."""
+        from scanpy_diff._stats import wilcoxon_test
+
+        x1 = simple_adata.X[:100]
+        x2 = simple_adata.X[100:]
+        serial_scores, serial_pvals = wilcoxon_test(
+            x1, x2, block_size=7, n_jobs=1, verbose=False
+        )
+        parallel_scores, parallel_pvals = wilcoxon_test(
+            x1, x2, block_size=7, n_jobs=2, verbose=False
+        )
+        np.testing.assert_array_equal(parallel_scores, serial_scores)
+        np.testing.assert_array_equal(parallel_pvals, serial_pvals)
+
+    def test_find_markers_parallel_matches_serial(self, simple_adata):
+        """The public Wilcoxon API should be invariant to n_jobs."""
+        serial = find_markers(
+            simple_adata,
+            groupby="cluster",
+            group="0",
+            method="wilcoxon",
+            verbose=False,
+            n_jobs=1,
+        )
+        parallel = find_markers(
+            simple_adata,
+            groupby="cluster",
+            group="0",
+            method="wilcoxon",
+            verbose=False,
+            n_jobs=2,
+        )
+        pd.testing.assert_frame_equal(parallel, serial)
+
+    def test_find_all_markers_parallel_matches_serial(self, multi_group_adata):
+        """find_all_markers should forward n_jobs to each group comparison."""
+        serial = find_all_markers(
+            multi_group_adata,
+            groupby="leiden",
+            verbose=False,
+            n_jobs=1,
+        )
+        parallel = find_all_markers(
+            multi_group_adata,
+            groupby="leiden",
+            verbose=False,
+            n_jobs=2,
+        )
+        pd.testing.assert_frame_equal(parallel, serial)
+
+    def test_find_all_markers_seurat_exact_matches_individual(self, multi_group_adata):
+        """Precomputed group statistics must not silently revert to legacy FC."""
+        common = dict(
+            groupby="leiden",
+            reference="rest",
+            method="wilcoxon",
+            min_pct=0.0,
+            logfc_threshold=0.0,
+            padj_cutoff=1.0,
+            only_positive=False,
+            log2fc_mode="seurat_exact",
+            correction_method="bonferroni",
+            verbose=False,
+        )
+        all_result = find_all_markers(multi_group_adata, n_jobs=2, **common)
+        for group in ["0", "1"]:
+            single = find_markers(multi_group_adata, group=group, n_jobs=1, **common)
+            merged = all_result[all_result["cluster"] == group].merge(
+                single, on="gene", suffixes=("_all", "_single")
+            )
+            np.testing.assert_allclose(
+                merged["log2fc_all"], merged["log2fc_single"], rtol=1e-12, atol=1e-12
+            )
+            np.testing.assert_allclose(
+                merged["padj_all"], merged["padj_single"], rtol=1e-12, atol=1e-12
+            )
+
+    def test_sparse_seurat_exact_matches_dense(self, simple_adata):
+        """Exact Seurat FC should work identically for sparse and dense input."""
+        from scipy import sparse
+
+        sparse_adata = simple_adata.copy()
+        sparse_adata.X = sparse.csr_matrix(sparse_adata.X)
+        kwargs = dict(
+            groupby="cluster",
+            group="0",
+            reference="1",
+            method="wilcoxon",
+            log2fc_mode="seurat_exact",
+            correction_method="bonferroni",
+            correction_scope="tested",
+            verbose=False,
+        )
+        dense = find_markers(simple_adata, **kwargs)
+        sparse_result = find_markers(sparse_adata, **kwargs)
+        pd.testing.assert_frame_equal(sparse_result, dense)
+
+    def test_roc_parallel_matches_serial(self, simple_adata):
+        """ROC shares the Wilcoxon engine and must also be thread invariant."""
+        from scanpy_diff._stats import roc_test
+
+        x1 = simple_adata.X[:100]
+        x2 = simple_adata.X[100:]
+        serial_scores, serial_pvals = roc_test(x1, x2, block_size=7, n_jobs=1)
+        parallel_scores, parallel_pvals = roc_test(x1, x2, block_size=7, n_jobs=2)
+        np.testing.assert_array_equal(parallel_scores, serial_scores)
+        np.testing.assert_array_equal(parallel_pvals, serial_pvals)
+
+    def test_seurat_bonferroni_uses_tested_scope(self, simple_adata):
+        """Seurat corrects only genes actually tested after pre-filtering."""
+        tested = find_markers(
+            simple_adata,
+            groupby="cluster",
+            group="0",
+            reference="1",
+            method="wilcoxon",
+            min_pct=0.9,
+            logfc_threshold=0.0,
+            correction_method="bonferroni",
+            correction_scope="tested",
+            verbose=False,
+        )
+        all_genes = find_markers(
+            simple_adata,
+            groupby="cluster",
+            group="0",
+            reference="1",
+            method="wilcoxon",
+            min_pct=0.9,
+            logfc_threshold=0.0,
+            correction_method="bonferroni",
+            correction_scope="all_genes",
+            verbose=False,
+        )
+        np.testing.assert_allclose(
+            tested["padj"],
+            np.minimum(tested["pval"] * len(tested), 1.0),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            all_genes["padj"],
+            np.minimum(all_genes["pval"] * simple_adata.n_vars, 1.0),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+
+    def test_n_jobs_appended_after_existing_positional_args(self):
+        """Adding n_jobs must not shift verbose/groups positional arguments."""
+        import inspect
+
+        from scanpy_diff._diff import find_all_markers, find_markers
+
+        find_markers_params = list(inspect.signature(find_markers).parameters)
+        find_all_params = list(inspect.signature(find_all_markers).parameters)
+        assert find_markers_params.index("n_jobs") > find_markers_params.index("verbose")
+        assert find_all_params.index("n_jobs") > find_all_params.index("verbose")
+
+    def test_effective_n_jobs_convention(self):
+        """Negative job counts should follow joblib's CPU-relative convention."""
+        from scanpy_diff._stats import _effective_n_jobs
+
+        assert _effective_n_jobs(None) == 1
+        assert _effective_n_jobs(0) == 1
+        assert _effective_n_jobs(3) == 3
+        assert _effective_n_jobs(-1) >= 1
+
+    def test_deseq2_forwards_n_cpus(self, monkeypatch):
+        """n_jobs should be forwarded to both pydeseq2 fitting and testing."""
+        pytest.importorskip("pydeseq2")
+        import pydeseq2.dds as dds_module
+        import pydeseq2.ds as ds_module
+
+        from scanpy_diff._stats import deseq2_test
+
+        captured = {}
+
+        class FakeDeseqDataSet:
+            def __init__(self, *, counts, metadata, quiet=False, n_cpus=None, **kwargs):
+                captured["dds_n_cpus"] = n_cpus
+                self.columns = counts.columns
+
+            def deseq2(self):
+                pass
+
+        class FakeDeseqStats:
+            def __init__(
+                self,
+                dds,
+                contrast,
+                cooks_filter=True,
+                independent_filter=True,
+                quiet=False,
+                n_cpus=None,
+                **kwargs,
+            ):
+                captured["stats_n_cpus"] = n_cpus
+                self.results_df = pd.DataFrame(
+                    {
+                        "log2FoldChange": np.zeros(len(dds.columns)),
+                        "pvalue": np.ones(len(dds.columns)),
+                    },
+                    index=dds.columns,
+                )
+
+            def summary(self):
+                pass
+
+        monkeypatch.setattr(dds_module, "DeseqDataSet", FakeDeseqDataSet)
+        monkeypatch.setattr(ds_module, "DeseqStats", FakeDeseqStats)
+
+        counts = np.arange(1, 25, dtype=float).reshape(8, 3)
+        obs = pd.DataFrame(
+            {
+                "condition": ["A"] * 4 + ["B"] * 4,
+                "sample": ["a1", "a1", "a2", "a2", "b1", "b1", "b2", "b2"],
+            }
+        )
+        adata = AnnData(X=counts, obs=obs)
+        deseq2_test(
+            adata,
+            groupby="condition",
+            group="A",
+            reference="B",
+            replicate_col="sample",
+            n_cpus=2,
+            verbose=False,
+        )
+        assert captured == {"dds_n_cpus": 2, "stats_n_cpus": 2}
+
+    def test_deseq2_04_reuses_inference_for_wald(self, monkeypatch):
+        """pydeseq2 0.4 lacks DeseqStats(n_cpus=...); reuse dds.inference."""
+        pytest.importorskip("pydeseq2")
+        import pydeseq2.dds as dds_module
+        import pydeseq2.ds as ds_module
+
+        from scanpy_diff._stats import deseq2_test
+
+        captured = {}
+        inference = object()
+
+        class FakeDeseqDataSet:
+            def __init__(self, *, counts, metadata, quiet=False, n_cpus=None, **kwargs):
+                captured["dds_n_cpus"] = n_cpus
+                self.columns = counts.columns
+                self.inference = inference
+
+            def deseq2(self):
+                pass
+
+        class FakeDeseqStats:
+            def __init__(
+                self,
+                dds,
+                contrast,
+                cooks_filter=True,
+                independent_filter=True,
+                quiet=False,
+                inference=None,
+                **kwargs,
+            ):
+                captured["stats_inference"] = inference
+                self.results_df = pd.DataFrame(
+                    {
+                        "log2FoldChange": np.zeros(len(dds.columns)),
+                        "pvalue": np.ones(len(dds.columns)),
+                    },
+                    index=dds.columns,
+                )
+
+            def summary(self):
+                pass
+
+        monkeypatch.setattr(dds_module, "DeseqDataSet", FakeDeseqDataSet)
+        monkeypatch.setattr(ds_module, "DeseqStats", FakeDeseqStats)
+
+        counts = np.arange(1, 25, dtype=float).reshape(8, 3)
+        obs = pd.DataFrame(
+            {
+                "condition": ["A"] * 4 + ["B"] * 4,
+                "sample": ["a1", "a1", "a2", "a2", "b1", "b1", "b2", "b2"],
+            }
+        )
+        adata = AnnData(X=counts, obs=obs)
+        deseq2_test(
+            adata,
+            groupby="condition",
+            group="A",
+            reference="B",
+            replicate_col="sample",
+            n_cpus=2,
+            verbose=False,
+        )
+        assert captured["dds_n_cpus"] == 2
+        assert captured["stats_inference"] is inference
