@@ -13,7 +13,9 @@ And returns:
 from __future__ import annotations
 
 import inspect
+import os
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Literal, Optional, Tuple
 
 import numpy as np
@@ -27,11 +29,21 @@ from scipy.special import xlogy
 # ---------------------------------------------------------------------------
 
 
+def _effective_n_jobs(n_jobs: Optional[int]) -> int:
+    """Resolve a job count using the same convention as joblib."""
+    if n_jobs is None or n_jobs == 0:
+        return 1
+    if n_jobs < 0:
+        return max(1, (os.cpu_count() or 1) + 1 + n_jobs)
+    return int(n_jobs)
+
+
 def wilcoxon_test(
     X_group: np.ndarray | sparse.spmatrix,
     X_rest: np.ndarray | sparse.spmatrix,
     verbose: bool = False,
     block_size: int = 1000,
+    n_jobs: Optional[int] = 1,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Wilcoxon rank-sum (Mann-Whitney U) test for each gene.
@@ -46,6 +58,9 @@ def wilcoxon_test(
         Print progress.
     block_size : int
         Number of genes to process in a block to prevent memory issues.
+    n_jobs : int, optional
+        Number of threads used for independent gene blocks. ``None`` or ``0``
+        means serial execution; negative values follow joblib convention.
 
     Returns
     -------
@@ -60,8 +75,9 @@ def wilcoxon_test(
 
     n1 = X_group.shape[0]
     n2 = X_rest.shape[0]
+    n_jobs = _effective_n_jobs(n_jobs)
 
-    for start in range(0, n_genes, block_size):
+    def run_block(start: int):
         end = min(start + block_size, n_genes)
         g_block = X_group[:, start:end]
         r_block = X_rest[:, start:end]
@@ -71,26 +87,37 @@ def wilcoxon_test(
             r_block = r_block.toarray()
 
         if g_block.shape[1] == 0:
-            continue
+            return start, end, np.empty(0), np.empty(0)
 
-        # Use scipy.stats.mannwhitneyu vectorized over axis 0
+        # scipy releases the GIL during ranking/sorting, so gene blocks can be
+        # processed efficiently by threads without copying the full matrix.
         stat, pval = stats.mannwhitneyu(g_block, r_block, alternative="two-sided", axis=0)
 
-        # Identify constant columns (where all values in g_block are equal,
-        # all values in r_block are equal, and the values are equal)
         is_g_const = np.all(g_block == g_block[0:1, :], axis=0)
         is_r_const = np.all(r_block == r_block[0:1, :], axis=0)
         is_both_const_and_equal = is_g_const & is_r_const & (g_block[0, :] == r_block[0, :])
 
         stat = np.where(is_both_const_and_equal, n1 * n2 / 2, stat)
         pval = np.where(is_both_const_and_equal, 1.0, pval)
+        return start, end, stat / (n1 * n2), pval
 
-        scores[start:end] = stat / (n1 * n2)
-        pvals[start:end] = pval
-
-        if verbose:
-            pct = end / n_genes * 100
-            print(f"  [wilcoxon] processed {end}/{n_genes} genes ({pct:.0f}%)")
+    starts = range(0, n_genes, block_size)
+    if n_jobs == 1:
+        results = map(run_block, starts)
+        for start, end, block_scores, block_pvals in results:
+            scores[start:end] = block_scores
+            pvals[start:end] = block_pvals
+            if verbose:
+                pct = end / n_genes * 100
+                print(f"  [wilcoxon] processed {end}/{n_genes} genes ({pct:.0f}%)")
+    else:
+        with ThreadPoolExecutor(max_workers=n_jobs) as executor:
+            for start, end, block_scores, block_pvals in executor.map(run_block, starts):
+                scores[start:end] = block_scores
+                pvals[start:end] = block_pvals
+                if verbose:
+                    pct = end / n_genes * 100
+                    print(f"  [wilcoxon] processed {end}/{n_genes} genes ({pct:.0f}%)")
 
     return scores, pvals
 
@@ -251,6 +278,7 @@ def deseq2_test(
     use_raw: bool = False,
     gene_indices: Optional[np.ndarray] = None,
     verbose: bool = False,
+    n_cpus: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     DESeq2 negative binomial test on pseudo-bulk samples aggregated from cells.
@@ -286,6 +314,9 @@ def deseq2_test(
         Positions of the genes to test; ``None`` tests every gene.
     verbose : bool
         Print progress.
+    n_cpus : int, optional
+        Number of processes forwarded to pydeseq2. ``None`` preserves
+        pydeseq2's default (all available CPUs).
 
     Returns
     -------
@@ -446,13 +477,27 @@ def deseq2_test(
     else:
         design_kwargs = {"design_factors": design_factors}
 
+    dds_parallel_kwargs = {}
+    if n_cpus is not None and "n_cpus" in inspect.signature(DeseqDataSet).parameters:
+        dds_parallel_kwargs["n_cpus"] = n_cpus
+
     dds = DeseqDataSet(
         counts=counts_df,
         metadata=sample_meta[design_factors],
         quiet=not verbose,
         **design_kwargs,
+        **dds_parallel_kwargs,
     )
     dds.deseq2()
+
+    stats_parallel_kwargs = {}
+    stats_params = inspect.signature(DeseqStats).parameters
+    if n_cpus is not None and "n_cpus" in stats_params:
+        stats_parallel_kwargs["n_cpus"] = n_cpus
+    elif n_cpus is not None and "inference" in stats_params and hasattr(dds, "inference"):
+        # pydeseq2 0.4 accepts n_cpus only in DeseqDataSet. Reuse its
+        # inference object so the Wald stage uses the same process pool.
+        stats_parallel_kwargs["inference"] = dds.inference
 
     stat_res = DeseqStats(
         dds,
@@ -460,6 +505,7 @@ def deseq2_test(
         cooks_filter=True,
         independent_filter=False,
         quiet=not verbose,
+        **stats_parallel_kwargs,
     )
     stat_res.summary()
 
@@ -484,11 +530,18 @@ def roc_test(
     X_rest: np.ndarray | sparse.spmatrix,
     verbose: bool = False,
     block_size: int = 1000,
+    n_jobs: Optional[int] = 1,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     ROC AUC analysis for each gene. Matches the Wilcoxon test U-statistic mathematically.
     """
-    return wilcoxon_test(X_group, X_rest, verbose=verbose, block_size=block_size)
+    return wilcoxon_test(
+        X_group,
+        X_rest,
+        verbose=verbose,
+        block_size=block_size,
+        n_jobs=n_jobs,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -567,7 +620,7 @@ def compute_log2fc(
     pseudocount: float = 1.0,
     expression_scale: Literal["log", "raw", "linear"] = "log",
     log_base: Optional[float] = None,
-    mode: Literal["seurat", "scanpy"] = "seurat",
+    mode: Literal["seurat", "seurat_exact", "scanpy"] = "seurat",
 ) -> np.ndarray:
     """
     Compute average log fold change between two groups.
@@ -586,8 +639,12 @@ def compute_log2fc(
         Input scale of expression data (default "log").
     log_base : float, optional
         Base of the log transformation if expression_scale="log" (default e).
-    mode : Literal["seurat", "scanpy"]
-        Formula mode: "seurat" (expm1 -> mean -> log2(mean+1)) or "scanpy" (mean_log1 - mean_log2).
+    mode : Literal["seurat", "seurat_exact", "scanpy"]
+        Formula mode. ``"seurat_exact"`` matches Seurat's FoldChange:
+        ``log2((sum(expm1(x)) + pseudocount) / n)``. The legacy ``"seurat"``
+        mode uses ``log2(mean(expm1(x)) + pseudocount)`` and is kept for
+        backward compatibility. ``"scanpy"`` returns the difference of mean
+        log expression values.
     """
     if mode == "scanpy":
         if sparse.issparse(X_group):
@@ -609,6 +666,19 @@ def compute_log2fc(
 
     X_group_lin = _to_linear_scale(X_group, scale=expression_scale, log_base=log_base)
     X_rest_lin = _to_linear_scale(X_rest, scale=expression_scale, log_base=log_base)
+
+    if mode == "seurat_exact":
+        if sparse.issparse(X_group_lin):
+            sum1 = np.asarray(X_group_lin.sum(axis=0)).ravel()
+        else:
+            sum1 = X_group_lin.sum(axis=0)
+        if sparse.issparse(X_rest_lin):
+            sum2 = np.asarray(X_rest_lin.sum(axis=0)).ravel()
+        else:
+            sum2 = X_rest_lin.sum(axis=0)
+        return np.log2((sum1 + pseudocount) / X_group.shape[0]) - np.log2(
+            (sum2 + pseudocount) / X_rest.shape[0]
+        )
 
     if sparse.issparse(X_group_lin):
         mean1 = np.asarray(X_group_lin.mean(axis=0)).flatten()

@@ -19,6 +19,7 @@ from scipy import sparse
 
 from ._stats import (
     _detection_rate,
+    _effective_n_jobs,
     _to_linear_scale,
     adjust_pvalues,
     bimod_test,
@@ -108,11 +109,12 @@ def find_markers(
     correction_scope: Literal["tested", "all_genes"] = "all_genes",
     expression_scale: Literal["log", "raw", "linear"] = "log",
     log_base: Optional[float] = None,
-    log2fc_mode: Literal["seurat", "scanpy"] = "seurat",
+    log2fc_mode: Literal["seurat", "seurat_exact", "scanpy"] = "seurat",
     tie_correct: bool = True,
     use_raw: bool = False,
     verbose: bool = True,
     _precomputed_stats: Optional[dict] = None,
+    n_jobs: Optional[int] = None,
 ) -> pd.DataFrame:
     """
     Find markers for a group vs. a reference group.
@@ -120,6 +122,11 @@ def find_markers(
     This is the primary differential expression function, analogous to
     Seurat's ``FindMarkers()``. It compares expression in ``group`` against
     ``reference`` (or all other cells if ``reference='rest'``).
+
+    ``n_jobs`` controls thread/process parallelism for supported methods.
+    ``log2fc_mode="seurat_exact"`` together with
+    ``correction_method="bonferroni"`` and ``correction_scope="tested"``
+    matches Seurat's FoldChange and default multiple-testing correction.
     """
     # ------------------------------------------------------------------
     # 1. Input validation
@@ -233,7 +240,7 @@ def find_markers(
             mean2 = _precomputed_stats["means"][ref_name]
 
         mean1 = _precomputed_stats["means"][group_str]
-        if log2fc_mode == "scanpy":
+        if log2fc_mode in {"scanpy", "seurat_exact"}:
             # Compute directly using compute_log2fc
             X_group = _precomputed_stats["X_full"][mask_group, :]
             X_rest = _precomputed_stats["X_full"][mask_ref, :]
@@ -334,19 +341,30 @@ def find_markers(
             use_raw=use_raw,
             gene_indices=gene_indices,
             verbose=verbose,
+            n_cpus=n_jobs,
         )
     else:
         X_group_sub = X_full[mask_group, :][:, gene_indices]
         X_rest_sub = X_full[mask_ref, :][:, gene_indices]
 
         if method == "wilcoxon":
-            scores, pvals = wilcoxon_test(X_group_sub, X_rest_sub, verbose=verbose)
+            scores, pvals = wilcoxon_test(
+                X_group_sub,
+                X_rest_sub,
+                verbose=verbose,
+                n_jobs=n_jobs,
+            )
         elif method == "t-test":
             scores, pvals = ttest(X_group_sub, X_rest_sub)
         elif method == "logreg":
             scores, pvals = logistic_regression_test(X_group_sub, X_rest_sub, verbose=verbose)
         elif method == "roc":
-            scores, pvals = roc_test(X_group_sub, X_rest_sub, verbose=verbose)
+            scores, pvals = roc_test(
+                X_group_sub,
+                X_rest_sub,
+                verbose=verbose,
+                n_jobs=n_jobs,
+            )
         elif method == "bimod":
             scores, pvals = bimod_test(X_group_sub, X_rest_sub, verbose=verbose)
         elif method == "poisson":
@@ -423,6 +441,8 @@ def find_markers(
     result.attrs["min_pct"] = min_pct
     result.attrs["min_pct_reference"] = min_pct_reference
     result.attrs["logfc_threshold"] = logfc_threshold
+    result.attrs["log2fc_mode"] = log2fc_mode
+    result.attrs["n_jobs"] = _effective_n_jobs(n_jobs)
 
     if verbose:
         elapsed = time.perf_counter() - t_start
@@ -453,11 +473,12 @@ def find_all_markers(
     correction_scope: Literal["tested", "all_genes"] = "all_genes",
     expression_scale: Literal["log", "raw", "linear"] = "log",
     log_base: Optional[float] = None,
-    log2fc_mode: Literal["seurat", "scanpy"] = "seurat",
+    log2fc_mode: Literal["seurat", "seurat_exact", "scanpy"] = "seurat",
     use_raw: bool = False,
     groups: Optional[List[Union[str, int]]] = None,
     ignore_failures: bool = False,
     verbose: bool = True,
+    n_jobs: Optional[int] = None,
 ) -> pd.DataFrame:
     """
     Find markers for all groups against a reference.
@@ -576,6 +597,7 @@ def find_all_markers(
                 log_base=log_base,
                 log2fc_mode=log2fc_mode,
                 use_raw=use_raw,
+                n_jobs=n_jobs,
                 verbose=False,  # Suppress per-group verbosity
                 _precomputed_stats=precomputed_stats,
             )
